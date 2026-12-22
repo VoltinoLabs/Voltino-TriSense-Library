@@ -8,6 +8,10 @@
 
 The library features **two Sensor Fusion engines** — `SimpleTriFusion` (lightweight, gyro-only) and `AdvancedTriFusion` (full AHRS with adaptive quaternion-based complementary filtering) — to provide stable, drift-free orientation (Roll, Pitch, Yaw) and Earth-frame Global Acceleration.
 
+> **Fixed in v1.7.1:** gyro/accel calibration at an ODR above 1 kHz. `autoCalibrateGyro()` and `autoCalibrateAccel()` read on a fixed 1 ms clock, so at 2 kHz the FIFO overflowed for most of the run, an overflow can leave the FIFO read mid-packet, and the calibration then averaged shifted bytes into the offset (on a real module: −157 / −143 / −157 °/s on a still board). The calibration loops now drain the FIFO as fast as samples arrive, and every FIFO read checks the packet header and resynchronises the FIFO when alignment is lost (`getFIFOResyncCount()`).
+>
+> **New in v1.7.0:** ICM-42688-P sample tap — `imu.setSampleTap(fn, ctx)` passes every sample `readIMU()`/`readFIFO()` hands out to a callback, so a second consumer (e.g. a vibration analyser) sees the full stream while the fusion code stays the only FIFO reader ([details](#-sample-tap--a-second-consumer-without-a-second-fifo-reader)).
+
 > **New in v1.6.0:** SPI pin release on RP2040/RP2350, AVR, megaAVR, SAMD, ESP32, Teensy and STM32 — removes a 30–50 mA cross-conduction between the MCU and the TriSense Pro's SCK/MOSI level shifter ([details](#spi-pin-release-trisense-pro-level-shifter)), I2C interface of the IMU disabled in SPI mode, optional SPI mode 3, `TriSenseConfig` for magnetometer/barometer/IMU rates, `TriSense::sleep()` / `wake()`, BMP580 OSR/ODR validity check, and a `LowPower` example.
 
 > **New in v1.3.0:** Tilt-compensated magnetometer-only heading (`getMagHeadingDegrees()`), full-batch accelerometer averaging for world-frame acceleration, corrected yaw gyro-bias learning, FIFO overflow detection, burst FIFO reads (~18× fewer bus transactions), and a custom SPI/I2C pin-mapping example.
@@ -437,6 +441,8 @@ void setup() {
 
 Or manually: Keep the board perfectly still. The code averages gyro samples to find zero-rate offsets and stores them as `gyrOffset[3]`.
 
+With a FIFO enabled the calibration flushes it first and then reads **every** sample the chip produces, as fast as they arrive, at any ODR; without a FIFO it reads the data registers once per sample period. (Up to 1.7.0 both calibrations read on a fixed 1 ms clock, which at ODR > 1 kHz overflowed the FIFO and could return a badly wrong offset.)
+
 ### 2. Accelerometer — 6-Point Sphere Fit
 
 Use `autoCalibrateAccel()`:
@@ -495,6 +501,28 @@ In 20-bit mode the packet's 20-bit field is the 16-bit sample shifted left by 4 
 
 Faster draining directly reduces the chance of overflowing the FIFO in the first place. On I2C the bulk read is automatically split into Wire-buffer-sized chunks; the FIFO read pointer advances per byte, so packets still stream consecutively.
 
+### 🔌 Sample Tap — a second consumer without a second FIFO reader
+
+The FIFO is a queue: every packet can be handed out **once**. If two pieces of code both call `readFIFO()` — say a fusion library draining it for attitude and a vibration analyser wanting the raw stream — each gets only the packets the other did not take. Neither sees a complete, evenly spaced signal: the fusion integrates with gaps (lost rotation, and a `dt` that no longer matches), and the analyser's spectrum is aliased by irregular sampling. Nothing reports an error; the data is just quietly wrong.
+
+`setSampleTap()` solves this without touching the bus. Register a callback and the driver calls it with **every sample `readIMU()` / `readFIFO()` successfully hands out**, whoever the caller is, in the same calibrated units (g, °/s — accel offset/scale and gyro offset already applied), in FIFO order. The fusion code stays the only FIFO reader; the tap just watches the stream go by.
+
+```cpp
+// e.g. a vibration analyser fed at the full IMU rate (2 kHz -> 0.5-500 Hz)
+static void onSample(const float acc_g[3], const float gyr_dps[3], void *ctx) {
+  static_cast<VibAnalyzer *>(ctx)->push(acc_g, gyr_dps);   // copy into a ring buffer, return
+}
+
+sensor.imu.setSampleTap(&onSample, &analyzer);   // ctx is passed back unchanged
+// ... fusion.update() / any readFIFO() drain now also feeds the analyser ...
+sensor.imu.setSampleTap(nullptr);                // off again
+```
+
+- Called only after a successful read; a `false` from `readIMU()` (empty FIFO, bus error) produces no call. Message/empty packets the driver skips are never passed on.
+- Works in all three modes (`FIFO_NONE`, `FIFO_16BIT`, `FIFO_20BIT_HIRES`) and in `TRISENSE_LITE` builds.
+- It runs **inside the reader's call** (possibly in the middle of a drain of hundreds of packets): keep it short — copy into a buffer and return. No printing, no blocking, no bus access, and no calls back into `readIMU()`/`readFIFO()`.
+- With no tap set, the cost is one pointer test per sample.
+
 ### 🧭 Magnetometer Calibration Order
 
 Hard iron is a fixed offset in the magnetometer's **own physical axes**, and soft iron a linear distortion in those same axes — both are properties of the sensor and whatever magnetic material sits next to it. MotionCal therefore fits them in raw sensor axes, and the library removes them **before** `setMountOrientation()`'s axis remapping. Only the corrected, physically-real field vector is rotated into the mount frame.
@@ -521,7 +549,20 @@ On every buffer refill the driver checks the FIFO count: a count within two pack
 
 The hardware `FIFO_FULL` bit in `INT_STATUS` is **not** used. On a real module (XIAO RP2350, HiRes, 8 kHz) it read as set on almost every refill while the FIFO held one or two packets and every sample arrived, so it reported overflows that never happened. The driver does not read `INT_STATUS` at all, and leaves `INT_SOURCE0` alone.
 
-When the flag is raised, the driver also reads the chip's own lost-packet counter (`FIFO_LOST_PKT`), which `getLostPacketCount()` accumulates.
+When the flag is raised, the driver also reads the chip's own lost-packet counter (`FIFO_LOST_PKT`), which `getLostPacketCount()` accumulates. The counter's baseline is taken on the first FIFO refill after `begin()` / `resetLostPacketCount()`, so packets lost in the **first** overflow are counted too (previously the baseline was taken at the first overflow, and that overflow's losses were silently dropped).
+
+**Packet alignment.** In Stream mode a full FIFO discards its oldest data, and the read pointer can come out of that in the middle of a packet. Every packet read after it is then shifted - a gyro field built from another field's bytes, a large and perfectly steady wrong rate. From v1.7.1 every packet's header is checked (accel + gyro present, `HEADER_20` matching the mode); on a mismatch the driver drops its buffer and flushes the FIFO, that `readIMU()` returns `false`, and reading resumes aligned with the next packet. `getFIFOResyncCount()` counts these events and should stay 0.
+
+**FIFO timestamps.** Every FIFO packet carries the chip's 16-bit ODR timestamp (1 µs per LSB at the power-on `TMST_CONFIG`, chip clock, wraps every 65.536 ms). After `readIMU()` returns a FIFO sample, `getFIFOTimestamp()` gives that packet's timestamp and `hasFIFOTimestamp()` says whether the packet header marked it as one (false in `FIFO_NONE`). The difference of two consecutive timestamps (`uint16_t` subtraction handles the wrap) is the true sample spacing — a gap of about twice the ODR period means a sample is missing, which an INS can use instead of assuming a fixed `dt`:
+
+```cpp
+static uint16_t lastTs; static bool haveTs = false;
+if (imu.readIMU(ax, ay, az, gx, gy, gz) && imu.hasFIFOTimestamp()) {
+  uint16_t ts = imu.getFIFOTimestamp();
+  if (haveTs) { uint16_t dtUs = ts - lastTs; /* 1000 at 1 kHz; ~2000 = one lost */ }
+  lastTs = ts; haveTs = true;
+}
+```
 
 **The library never prints anything** — poll it from your sketch:
 
@@ -533,6 +574,80 @@ if (sensor.imu.fifoOverflowed()) {                  // self-clearing since last 
 ```
 
 The usual cause is a blocking `Serial.print` at a low baud rate. If you see overflows, raise the baud rate (921600), log binary, or lower the ODR.
+
+---
+
+## Anti-alias and UI filters (ICM-42688-P)
+
+The IMU's signal path is *ADC → anti-alias filter (AAF) → decimator → UI filter → data registers / FIFO*. Both filters can be set from the driver.
+
+### Anti-alias filter
+
+The AAF decides how much vibration above the output Nyquist frequency folds back into the band your fusion integrates — on a rocket (motor buzz, fin flutter) it matters more than the ODR. Its 3 dB frequency is set by the coefficient triple `AAF_DELT` / `AAF_DELTSQR` / `AAF_BITSHIFT`, which must be taken together from the datasheet's AAF table (DS-000347, section 5.3: 63 steps from 42 Hz to 3979 Hz). The driver carries that table and picks the row **nearest** to the frequency you ask for (a tie goes to the lower frequency):
+
+```cpp
+sensor.imu.setODR(ODR_1KHZ);
+sensor.imu.setFIFOMode(FIFO_16BIT);
+// Gyro AAF ~250 Hz, accel ~200 Hz  ->  258 Hz and 213 Hz table rows
+if (!sensor.imu.setAntiAliasFilter(250, 200)) Serial.println("AAF write did not verify");
+Serial.println(sensor.imu.getGyroAntiAliasFilterHz());   // 258
+Serial.println(sensor.imu.getAccelAntiAliasFilterHz());  // 213
+```
+
+| Call | Effect |
+|------|--------|
+| `setAntiAliasFilter(gyroHz, accelHz)` | Both filters in one power cycle. `0` = disable that filter (`AAF_DIS`) |
+| `setGyroAntiAliasFilter(hz)` / `setAccelAntiAliasFilter(hz)` | One filter; the other is not touched |
+| `getGyroAntiAliasFilterHz()` / `getAccelAntiAliasFilterHz()` | 3 dB frequency the chip holds; `0` = disabled, `0xFFFF` = read-back did not match any table row |
+| `ICM42688P::antiAliasFilterLookup(hz, &delt, &deltSqr, &bitShift)` | The row a setter would pick, without touching the chip |
+
+A few rows: 42, 84, 126, 170, 213, 258, 303, 348, 394, 441, 488, **536**, **585 (gyro power-on)**, 634 … 997 … **1163 (accel power-on)** … 2029 … 3979 Hz. Requests below 42 Hz or above 3979 Hz are clamped to the end rows.
+
+How the write is done:
+
+- The coefficients live in **bank 1** (gyro, `GYRO_CONFIG_STATIC2..5`, 0x0B–0x0E) and **bank 2** (accel, `ACCEL_CONFIG_STATIC2..4`, 0x03–0x05). The driver switches with `REG_BANK_SEL` (0x76), touches nothing but those registers while it is away from bank 0, and **always** switches back to bank 0 — also when the write fails.
+- `GYRO_CONFIG_STATIC2` and `ACCEL_CONFIG_STATIC2` are read-modify-written, so the gyro notch filter bit (`GYRO_NF_DIS`) and the reserved bits keep their values. The coefficients are written before the filter is enabled.
+- The datasheet (section 12.9) asks for the gyro and accel to be **off** while these static registers change. If they are running, the call waits out the gyro's 45 ms minimum on-time, switches both off, writes, switches them back on, waits the 30 ms gyro start-up and flushes the FIFO. **Budget ~80 ms** — configure the filters in `setup()`, not in flight. While the IMU is in `sleep()` nothing is power-cycled.
+- Every register is read back; the setter returns `false` if the chip did not take the value, and the getters report what the chip really holds.
+- The setting survives `sleep()` / `wake()`. `begin()` performs a soft reset, which restores the power-on values (gyro 585 Hz, accel 1163 Hz) — call the setters after `begin()` / `beginAll()`.
+
+### UI filter
+
+The UI filter is the output low-pass after the decimator. Its bandwidth is a fraction of the ODR (Low Noise mode):
+
+| Setting | Bandwidth | at 1 kHz ODR | at 200 Hz ODR |
+|---|---|---|---|
+| 0 | ODR/2 | 500 Hz | 100 Hz |
+| 1 (power-on) | max(400 Hz, ODR)/4 | 250 Hz | 100 Hz |
+| 2 | max(400 Hz, ODR)/5 | 200 Hz | 80 Hz |
+| 3 | max(400 Hz, ODR)/8 | 125 Hz | 50 Hz |
+| 4 | max(400 Hz, ODR)/10 | 100 Hz | 40 Hz |
+| 5 | max(400 Hz, ODR)/16 | 62.5 Hz | 25 Hz |
+| 6 | max(400 Hz, ODR)/20 | 50 Hz | 20 Hz |
+| 7 | max(400 Hz, ODR)/40 | 25 Hz | 10 Hz |
+
+```cpp
+sensor.imu.setUIFilter(100, 50);                                   // nearest setting at the current ODR
+sensor.imu.setUIFilterOrder(UI_FILT_3RD_ORDER, UI_FILT_2ND_ORDER); // power-on: 2nd order for both
+Serial.println(sensor.imu.getGyroUIFilterHz());                    // 100.0 at 1 kHz
+```
+
+| Call | Effect |
+|------|--------|
+| `setUIFilter(gyroHz, accelHz)` | Nearest setting at the ODR in effect (tie → lower bandwidth). `<= 0` leaves that sensor's filter alone. The request is **remembered**: when the ODR changes (`setODR()`, the bus-bandwidth limiter, `stepDownODR()`) the nearest setting is chosen again for the new ODR |
+| `setUIFilterOrder(gyroOrder, accelOrder)` | `UI_FILT_1ST_ORDER` / `UI_FILT_2ND_ORDER` / `UI_FILT_3RD_ORDER` |
+| `getGyroUIFilterHz()` / `getAccelUIFilterHz()` | Nominal bandwidth (Hz) of the setting in effect at the ODR in effect. The exact −3 dB point also depends on the filter order |
+| `getGyroUIFilterOrder()` / `getAccelUIFilterOrder()` | Order in effect |
+
+Section 12.9 of the datasheet allows only ODR, full-scale range and sensor mode to change while the sensors run, so the UI filter registers (bank 0) get the same off → write → on treatment as the AAF: **~80 ms and a FIFO flush per call**. That includes an ODR change that makes a remembered `setUIFilter()` request land on a *different* setting; an ODR change that keeps the setting writes nothing. Each write is read back and the setter returns `false` on a mismatch. The low-latency settings 14 and 15 are not used by the driver. Without a `setUIFilter()` call the driver never writes `GYRO_ACCEL_CONFIG0`, so existing sketches behave exactly as before.
+
+### Host tests
+
+`tests/host` runs the driver against a register-level model of the chip (five banks behind `REG_BANK_SEL`, access log) and checks the exact bytes written to bank 1 / bank 2 for exact table rows, nearest-row rounding, both table ends and the disable case; that the sensors are off during those writes; that nothing meant for bank 0 lands in another bank; that the chip ends in bank 0 (also after a failed read-back); the UI filter bytes and their re-selection on an ODR change; and the FIFO timestamp and lost-packet bookkeeping.
+
+```bash
+make -C tests/host test
+```
 
 ---
 
@@ -712,8 +827,17 @@ In the simulation harness (`extras/hosttest`, `make accuracy`), none of the swit
 | `fifoOverflowed()` | True if the FIFO overflowed since the last call (self-clearing) |
 | `getFIFOOverflowCount()` | Total overflow events since boot |
 | `resetFIFOOverflowCount()` | Clear the overflow counter and flag |
+| `getLostPacketCount()` / `resetLostPacketCount()` | Packets the chip reports having discarded (`FIFO_LOST_PKT`) |
+| `getFIFOResyncCount()` | Times a misaligned FIFO packet was detected and the FIFO flushed to recover (should stay 0) |
+| `hasFIFOTimestamp()` / `getFIFOTimestamp()` | 16-bit ODR timestamp (µs) of the last FIFO packet returned |
+| `setAntiAliasFilter(gyroHz, accelHz)` | Nearest AAF table row for each (`0` = off); see [Anti-alias and UI filters](#anti-alias-and-ui-filters-icm-42688-p) |
+| `setGyroAntiAliasFilter(hz)` / `setAccelAntiAliasFilter(hz)` | One AAF only |
+| `getGyroAntiAliasFilterHz()` / `getAccelAntiAliasFilterHz()` | AAF 3 dB frequency in effect (`0` = off) |
+| `setUIFilter(gyroHz, accelHz)` / `setUIFilterOrder(g, a)` | UI filter bandwidth (nearest, follows ODR changes) / order |
+| `getGyroUIFilterHz()` / `getAccelUIFilterHz()` | UI filter bandwidth in effect |
 | `readIMU(ax, ay, az, gx, gy, gz)` | Read based on current FIFO mode |
 | `readFIFO(ax, ay, az, gx, gy, gz)` | Alias for `readIMU()` |
+| `setSampleTap(fn, ctx)` | Call `fn(acc_g, gyr_dps, ctx)` with every sample `readIMU()`/`readFIFO()` returns; `nullptr` disables |
 | `readTemperature()` | Read internal IMU temperature |
 | `setAccelOffset(x, y, z)` | Set software accelerometer offsets (**sensor axes**) |
 | `setAccelScale(x, y, z)` | Set software accelerometer scale factors (**sensor axes**) |
